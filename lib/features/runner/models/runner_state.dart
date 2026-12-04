@@ -1,12 +1,15 @@
 part of 'models.dart';
 
-/// Immutable state for the runner feature.
+/// Immutable state for the Kickstarter dashboard.
 final class RunnerState {
   const RunnerState({
     required this.baseDir,
     required this.now,
     this.services = const {},
-    this.selectedLogPath,
+    this.filter = .all,
+    this.selectedLogId,
+    this.dockerAvailable = false,
+    this.dockerVersion,
     this.launchAgentInstalled = false,
     this.busyAgent = false,
   });
@@ -14,19 +17,40 @@ final class RunnerState {
   final String baseDir;
   final DateTime now;
   final Map<String, ServiceItem> services;
-  final String? selectedLogPath;
+  final ServiceFilter filter;
+  final String? selectedLogId;
+  final bool dockerAvailable;
+  final String? dockerVersion;
   final bool launchAgentInstalled;
   final bool busyAgent;
 
-  String folderPath(ServiceGroup group) => '$baseDir/${group.folderName}';
+  List<ServiceItem> get allServices {
+    final list = services.values.toList(growable: false);
+    list.sort((a, b) {
+      final kindOrder = a.kind.index.compareTo(b.kind.index);
+      if (kindOrder != 0) return kindOrder;
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    return list;
+  }
 
-  String pathsJsonPath(ServiceGroup group) =>
-      '${folderPath(group)}/paths.json';
+  List<ServiceItem> get filteredServices => switch (filter) {
+    .all => allServices,
+    .workers => allServices.where((s) => s.isWorker).toList(growable: false),
+    .runners => allServices
+        .where((s) => s.isDockerRunner)
+        .toList(growable: false),
+  };
 
-  List<ServiceItem> get serviceList => services.values.toList(growable: false);
+  int get workerCount => services.values.where((s) => s.isWorker).length;
 
-  ServiceItem? get selectedService => switch (selectedLogPath) {
-    final path? => services[path],
+  int get runnerCount => services.values.where((s) => s.isDockerRunner).length;
+
+  int get runningCount =>
+      services.values.where((s) => s.status == .running).length;
+
+  ServiceItem? get selectedService => switch (selectedLogId) {
+    final id? => services[id],
     null => null,
   };
 
@@ -34,8 +58,12 @@ final class RunnerState {
     String? baseDir,
     DateTime? now,
     Map<String, ServiceItem>? services,
-    String? selectedLogPath,
+    ServiceFilter? filter,
+    String? selectedLogId,
     bool clearSelectedLog = false,
+    bool? dockerAvailable,
+    String? dockerVersion,
+    bool clearDockerVersion = false,
     bool? launchAgentInstalled,
     bool? busyAgent,
   }) {
@@ -43,9 +71,14 @@ final class RunnerState {
       baseDir: baseDir ?? this.baseDir,
       now: now ?? this.now,
       services: services ?? this.services,
-      selectedLogPath: clearSelectedLog
+      filter: filter ?? this.filter,
+      selectedLogId: clearSelectedLog
           ? null
-          : (selectedLogPath ?? this.selectedLogPath),
+          : (selectedLogId ?? this.selectedLogId),
+      dockerAvailable: dockerAvailable ?? this.dockerAvailable,
+      dockerVersion: clearDockerVersion
+          ? null
+          : (dockerVersion ?? this.dockerVersion),
       launchAgentInstalled: launchAgentInstalled ?? this.launchAgentInstalled,
       busyAgent: busyAgent ?? this.busyAgent,
     );

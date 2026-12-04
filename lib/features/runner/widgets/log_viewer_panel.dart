@@ -1,7 +1,7 @@
 part of 'widgets.dart';
 
-/// Side panel displaying live stdout/stderr output for the selected service.
-final class LogViewerPanel extends StatelessWidget {
+/// Side panel displaying live stdout/stderr or Docker container logs with search filter.
+final class LogViewerPanel extends StatefulWidget {
   const LogViewerPanel({
     required this.item,
     required this.onClear,
@@ -14,8 +14,30 @@ final class LogViewerPanel extends StatelessWidget {
   final VoidCallback onClose;
 
   @override
+  State<LogViewerPanel> createState() => _LogViewerPanelState();
+}
+
+final class _LogViewerPanelState extends State<LogViewerPanel> {
+  final TextEditingController _searchController = TextEditingController();
+  String _query = '';
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final text = item.logs.isEmpty ? 'No log output yet.' : item.logs.join('\n');
+    final item = widget.item;
+    final filtered = _query.isEmpty
+        ? item.logs
+        : item.logs
+              .where((l) => l.toLowerCase().contains(_query.toLowerCase()))
+              .toList(growable: false);
+    final emptyMessage = item.logs.isEmpty
+        ? 'Henüz log çıktısı yok.'
+        : 'Eşleşen satır yok.';
 
     return ColoredBox(
       color: const Color(0xFF0B1120),
@@ -28,10 +50,14 @@ final class LogViewerPanel extends StatelessWidget {
               padding: const .symmetric(horizontal: 14, vertical: 10),
               child: Row(
                 children: [
-                  const Icon(
-                    Icons.terminal_rounded,
+                  Icon(
+                    item.runsInDocker
+                        ? Icons.view_in_ar_rounded
+                        : Icons.terminal_rounded,
                     size: 16,
-                    color: Color(0xFF38BDF8),
+                    color: item.isContainerizedWorker
+                        ? const Color(0xFF10B981)
+                        : const Color(0xFF38BDF8),
                   ),
                   const SizedBox(width: 8),
                   Expanded(
@@ -45,21 +71,64 @@ final class LogViewerPanel extends StatelessWidget {
                       ),
                     ),
                   ),
+                  SizedBox(
+                    width: 160,
+                    height: 28,
+                    child: TextField(
+                      controller: _searchController,
+                      onChanged: (v) => setState(() => _query = v.trim()),
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontFamily: 'Menlo',
+                        color: Colors.white,
+                      ),
+                      decoration: InputDecoration(
+                        hintText: 'Filtrele...',
+                        hintStyle: const TextStyle(
+                          fontSize: 11,
+                          color: Color(0xFF64748B),
+                        ),
+                        contentPadding: const .symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        filled: true,
+                        fillColor: const Color(0xFF0F172A),
+                        border: OutlineInputBorder(
+                          borderRadius: .circular(6),
+                          borderSide: const BorderSide(
+                            color: Color(0xFF334155),
+                          ),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: .circular(6),
+                          borderSide: const BorderSide(
+                            color: Color(0xFF334155),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
                   IconButton(
-                    tooltip: 'Copy logs',
-                    onPressed: () {
-                      Clipboard.setData(ClipboardData(text: text));
-                    },
+                    tooltip: 'Logları kopyala',
+                    onPressed: filtered.isEmpty
+                        ? null
+                        : () {
+                            Clipboard.setData(
+                              ClipboardData(text: filtered.join('\n')),
+                            );
+                          },
                     icon: const Icon(Icons.copy_rounded, size: 16),
                   ),
                   IconButton(
-                    tooltip: 'Clear logs',
-                    onPressed: onClear,
+                    tooltip: 'Logları temizle',
+                    onPressed: widget.onClear,
                     icon: const Icon(Icons.delete_sweep_outlined, size: 18),
                   ),
                   IconButton(
-                    tooltip: 'Close',
-                    onPressed: onClose,
+                    tooltip: 'Kapat',
+                    onPressed: widget.onClose,
                     icon: const Icon(Icons.close_rounded, size: 18),
                   ),
                 ],
@@ -68,19 +137,37 @@ final class LogViewerPanel extends StatelessWidget {
           ),
           const Divider(height: 1, color: Color(0xFF1E293B)),
           Expanded(
-            child: SingleChildScrollView(
-              reverse: true,
-              padding: const .all(14),
-              child: SelectableText(
-                text,
-                style: const TextStyle(
-                  fontFamily: 'Menlo',
-                  fontSize: 12,
-                  height: 1.45,
-                  color: Color(0xFFE2E8F0),
-                ),
-              ),
-            ),
+            child: filtered.isEmpty
+                ? Padding(
+                    padding: const .all(14),
+                    child: Text(
+                      emptyMessage,
+                      style: const TextStyle(
+                        fontFamily: 'Menlo',
+                        fontSize: 12,
+                        color: Color(0xFF64748B),
+                      ),
+                    ),
+                  )
+                : SelectionArea(
+                    child: ListView.builder(
+                      reverse: true,
+                      padding: const .all(14),
+                      itemCount: filtered.length,
+                      itemBuilder: (_, index) {
+                        final line = filtered[filtered.length - 1 - index];
+                        return Text(
+                          line,
+                          style: const TextStyle(
+                            fontFamily: 'Menlo',
+                            fontSize: 12,
+                            height: 1.45,
+                            color: Color(0xFFE2E8F0),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
           ),
         ],
       ),

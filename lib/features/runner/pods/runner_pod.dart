@@ -1,16 +1,25 @@
 part of 'pods.dart';
 
-/// Provider for the main runner state and process lifecycle controller.
+/// Provider for the Kickstarter dashboard state and service lifecycle controller.
 final runnerPod = NotifierProvider<RunnerPod, RunnerState>(RunnerPod.new);
 
-/// Manages `~/.kickstarter` directories, background processes, 10s auto-restart, and 1s uptime ticks.
+/// Manages local host workers, optional containerized sandbox workers, and isolated Docker runners.
 final class RunnerPod extends Notifier<RunnerState> {
-  final Map<String, Process> _processes = {};
+  static const int _maxLogLines = 800;
+  static const Duration _logFlushInterval = Duration(milliseconds: 150);
+
+  final Map<String, Process> _workerProcesses = {};
   final Map<String, Timer> _restartTimers = {};
-  Timer? _tickTimer;
+  final Map<String, List<String>> _pendingLogs = {};
+  Timer? _logFlushTimer;
+  Process? _dockerLogProcess;
+  String? _dockerLogTargetId;
+  Timer? _dockerSyncTimer;
+  bool _syncingDocker = false;
 
   late final PathsRepo _pathsRepo;
   late final ProcessService _processService;
+  late final DockerService _dockerService;
   late final LaunchAgentService _agentService;
 
   @override
@@ -18,24 +27,27 @@ final class RunnerPod extends Notifier<RunnerState> {
     final baseDir = PathsRepo.resolveBaseDir();
     _pathsRepo = PathsRepo(baseDir: baseDir);
     _processService = const ProcessService();
+    _dockerService = const DockerService();
     _agentService = LaunchAgentService(baseDir: baseDir);
 
-    _tickTimer?.cancel();
-    _tickTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      state = state.copyWith(now: .now());
+    _dockerSyncTimer?.cancel();
+    _dockerSyncTimer = Timer.periodic(const Duration(seconds: 6), (_) {
+      unawaited(syncDockerStatus());
     });
 
     ref.onDispose(() {
-      _tickTimer?.cancel();
+      _logFlushTimer?.cancel();
+      _dockerSyncTimer?.cancel();
       for (final timer in _restartTimers.values) {
         timer.cancel();
       }
-      for (final proc in _processes.values) {
+      for (final proc in _workerProcesses.values) {
         unawaited(_processService.killProcessTree(proc));
       }
+      _stopDockerLogStream();
     });
 
-    Future.microtask(reloadPaths);
+    Future.microtask(reloadAll);
 
     return RunnerState(
       baseDir: baseDir,
@@ -44,51 +56,141 @@ final class RunnerPod extends Notifier<RunnerState> {
     );
   }
 
-  /// Ensures `~/.kickstarter/{worker,git-actions}/paths.json` exist and reconciles running services.
-  Future<void> reloadPaths() async {
+  /// Sets the active filter tab (`all`, `workers`, `runners`).
+  void setFilter(ServiceFilter filter) {
+    state = state.copyWith(filter: filter);
+  }
+
+  /// Reloads workers from `worker/paths.json` and runners from `runners/*`, then syncs Docker.
+  Future<void> reloadAll() async {
     final configured = await _pathsRepo.readAll();
-    final configuredByPath = {for (final item in configured) item.path: item};
+    final configuredById = {for (final item in configured) item.id: item};
     final current = Map<String, ServiceItem>.of(state.services);
 
     final removed = current.keys
-        .where((path) => !configuredByPath.containsKey(path))
+        .where((id) => !configuredById.containsKey(id))
         .toList();
-    for (final path in removed) {
-      await _stopInternal(path);
-      current.remove(path);
+    for (final id in removed) {
+      final item = current[id];
+      if (item != null && item.isHostWorker) {
+        await _stopWorkerInternal(id);
+      }
+      if (_dockerLogTargetId == id) {
+        _stopDockerLogStream();
+      }
+      current.remove(id);
     }
 
-    final added = <String>[];
+    final addedHostWorkers = <String>[];
     for (final item in configured) {
-      if (current[item.path] case final existing?) {
-        current[item.path] = existing.copyWith(
-          group: item.group,
+      if (current[item.id] case final existing?) {
+        current[item.id] = existing.copyWith(
+          path: item.path,
+          displayName: item.displayName,
           args: item.args,
+          env: item.env,
+          restartDelaySeconds: item.restartDelaySeconds,
+          containerConfig: item.containerConfig,
+          sandboxDir: item.sandboxDir,
+          clearSandboxDir: item.sandboxDir == null,
+          runnerConfig: item.runnerConfig,
         );
       } else {
-        current[item.path] = item;
-        added.add(item.path);
+        current[item.id] = item;
+        if (item.isHostWorker) {
+          addedHostWorkers.add(item.id);
+        }
       }
     }
 
     final clearSelected =
-        state.selectedLogPath != null &&
-        !current.containsKey(state.selectedLogPath);
+        state.selectedLogId != null &&
+        !current.containsKey(state.selectedLogId);
     state = state.copyWith(
       services: current,
       clearSelectedLog: clearSelected,
     );
 
-    for (final path in added) {
-      unawaited(startService(path));
+    for (final id in addedHostWorkers) {
+      unawaited(startService(id));
+    }
+
+    await syncDockerStatus();
+  }
+
+  /// Polls Docker daemon availability, container states, and live CPU/RAM metrics.
+  Future<void> syncDockerStatus() async {
+    if (_syncingDocker) return;
+    _syncingDocker = true;
+    try {
+      final (available, version) = await _dockerService.checkDocker();
+      if (!available) {
+        final next = Map<String, ServiceItem>.of(state.services);
+        for (final entry in next.entries) {
+          if (entry.value.runsInDocker && !entry.value.busy) {
+            next[entry.key] = entry.value.copyWith(
+              status: .stopped,
+              clearStartedAt: true,
+              clearStats: true,
+            );
+          }
+        }
+        state = state.copyWith(
+          dockerAvailable: false,
+          clearDockerVersion: true,
+          services: next,
+        );
+        return;
+      }
+
+      final dockerItems = state.services.values
+          .where((s) => s.runsInDocker && s.dockerContainerName != null)
+          .toList(growable: false);
+
+      final statsFuture = dockerItems.isEmpty
+          ? Future.value(const <String, DockerContainerStats>{})
+          : _dockerService.fetchAllStats();
+
+      final statusFutures = <String, Future<DockerContainerStatus>>{
+        for (final item in dockerItems)
+          item.id: _dockerService.inspectContainer(item.dockerContainerName!),
+      };
+
+      final statsMap = await statsFuture;
+      final next = Map<String, ServiceItem>.of(state.services);
+
+      for (final item in dockerItems) {
+        final existing = next[item.id];
+        if (existing == null || existing.busy) continue;
+        final inspect = await statusFutures[item.id]!;
+        final containerName = item.dockerContainerName!;
+        final stats = statsMap[containerName];
+
+        next[item.id] = existing.copyWith(
+          status: inspect.status,
+          startedAt: inspect.startedAt,
+          clearStartedAt: inspect.startedAt == null,
+          cpuPercent: stats?.cpuPercent,
+          memoryUsage: stats?.memoryUsage,
+          clearStats: stats == null,
+        );
+      }
+
+      state = state.copyWith(
+        dockerAvailable: true,
+        dockerVersion: version,
+        services: next,
+      );
+    } finally {
+      _syncingDocker = false;
     }
   }
 
-  /// Opens native macOS file picker, appends selected files to [group]'s `paths.json`, and starts them.
-  Future<void> pickAndAddFiles(ServiceGroup group) async {
+  /// Opens native macOS file picker, adds selected local worker scripts, and starts them.
+  Future<void> pickAndAddWorkers() async {
     await _pathsRepo.ensureStructure();
     final picked = await _processService.pickFiles(
-      defaultDir: _pathsRepo.groupDir(group),
+      defaultDir: _pathsRepo.workersDir,
     );
     if (picked.isEmpty) return;
 
@@ -96,170 +198,298 @@ final class RunnerPod extends Notifier<RunnerState> {
     final added = <String>[];
     for (final path in picked) {
       if (current.containsKey(path)) continue;
-      current[path] = ServiceItem(path: path, group: group);
+      current[path] = ServiceItem(id: path, kind: .worker, path: path);
       added.add(path);
     }
     if (added.isEmpty) return;
 
     state = state.copyWith(services: current);
-    await _pathsRepo.writeGroup(group, current.values);
+    await _pathsRepo.writeWorkers(current.values);
 
-    for (final path in added) {
-      unawaited(startService(path));
+    for (final id in added) {
+      unawaited(startService(id));
     }
   }
 
-  /// Opens `~/.kickstarter/<group>` folder in Finder.
-  Future<void> openGroupFolder(ServiceGroup group) async {
-    await _pathsRepo.ensureStructure();
-    await _processService.openFolder(_pathsRepo.groupDir(group));
-  }
-
-  /// Opens `~/.kickstarter/<group>/paths.json` in the system text editor.
-  Future<void> openGroupPathsJson(ServiceGroup group) async {
-    await _pathsRepo.ensureStructure();
-    await _processService.openFile(_pathsRepo.groupJsonPath(group));
-  }
-
-  /// Starts or restarts the service at [path].
-  Future<void> startService(String path) async {
-    if (!state.services.containsKey(path)) return;
-
-    _restartTimers.remove(path)?.cancel();
-    if (_processes.remove(path) case final existingProc?) {
-      await _processService.killProcessTree(existingProc);
+  /// Creates an isolated Docker DinD runner config on disk and starts its compose stack.
+  Future<String?> addDockerRunner(DockerRunnerConfig rawConfig) async {
+    final sanitized = DockerRunnerConfig.sanitizeName(rawConfig.name);
+    if (sanitized.isEmpty) return 'Geçersiz runner adı.';
+    final id = 'runner:$sanitized';
+    if (state.services.containsKey(id)) {
+      return '"$sanitized" adında bir runner zaten var.';
     }
 
-    if (!File(path).existsSync()) {
-      _updateItem(path, (item) {
-        return _appendLog(
-          item.copyWith(status: .missing, clearStartedAt: true),
-          'File not found: $path',
-        );
-      });
-      return;
-    }
+    final config = rawConfig.copyWith(name: sanitized);
+    final item = await _pathsRepo.writeRunner(config);
 
-    final currentArgs = state.services[path]?.args ?? const <String>[];
-    final argsSuffix = currentArgs.isEmpty ? '' : ' ${currentArgs.join(' ')}';
-
-    _updateItem(path, (item) {
-      return _appendLog(
-        item.copyWith(status: .running, startedAt: .now()),
-        'Starting: $path$argsSuffix',
-      );
-    });
-
-    try {
-      final proc = await _processService.startScript(
-        path: path,
-        args: currentArgs,
-        onLog: (line) {
-          _updateItem(path, (item) => _appendLog(item, line));
-        },
-      );
-      if (proc == null) return;
-      _processes[path] = proc;
-
-      final code = await proc.exitCode;
-      if (_processes[path] != proc) return;
-      _processes.remove(path);
-
-      if (!state.services.containsKey(path)) return;
-      final currentItem = state.services[path]!;
-      if (currentItem.status == .stopped) return;
-
-      _updateItem(path, (item) {
-        return _appendLog(
-          item.copyWith(
-            status: .restarting,
-            clearStartedAt: true,
-            lastExitCode: code,
-          ),
-          'Exited with code $code. Restarting in 10s...',
-        );
-      });
-
-      _restartTimers[path] = Timer(const Duration(seconds: 10), () {
-        if (state.services[path]?.status == .restarting) {
-          _updateItem(
-            path,
-            (item) => item.copyWith(restartCount: item.restartCount + 1),
-          );
-          unawaited(startService(path));
-        }
-      });
-    } on Object catch (e) {
-      _processes.remove(path);
-      _updateItem(path, (item) {
-        return _appendLog(
-          item.copyWith(status: .stopped, clearStartedAt: true),
-          'Start failed: $e',
-        );
-      });
-    }
+    final next = Map<String, ServiceItem>.of(state.services)..[item.id] = item;
+    state = state.copyWith(services: next);
+    unawaited(startService(item.id));
+    return null;
   }
 
-  /// Manually stops a running or waiting service.
-  Future<void> stopService(String path) async {
-    await _stopInternal(path);
-    _updateItem(path, (item) {
-      return _appendLog(
-        item.copyWith(status: .stopped, clearStartedAt: true),
-        'Stopped by user.',
-      );
-    });
-  }
+  /// Updates an existing Docker runner configuration and recreates its containers if running.
+  Future<String?> updateDockerRunner(
+    String id,
+    DockerRunnerConfig rawConfig,
+  ) async {
+    final existing = state.services[id];
+    if (existing == null || !existing.isDockerRunner) return 'Runner bulunamadı.';
 
-  /// Stops a service and removes its entry from `<group>/paths.json`.
-  Future<void> removeService(String path) async {
-    final removedItem = state.services[path];
-    await _stopInternal(path);
-    final next = Map<String, ServiceItem>.of(state.services)..remove(path);
-    state = state.copyWith(
-      services: next,
-      clearSelectedLog: state.selectedLogPath == path,
+    final config = rawConfig.copyWith(name: existing.runnerConfig!.name);
+    final updated = await _pathsRepo.writeRunner(config);
+    final wasActive =
+        existing.status == .running || existing.status == .restarting;
+
+    _updateItem(
+      id,
+      (item) => _appendLog(
+        item.copyWith(runnerConfig: updated.runnerConfig),
+        'Runner konfigürasyonu ve güvenlik politikası güncellendi.',
+      ),
     );
-    if (removedItem != null) {
-      await _pathsRepo.writeGroup(removedItem.group, next.values);
+
+    if (wasActive) {
+      unawaited(_startDockerService(id, forceRecreate: true));
     }
+    return null;
   }
 
-  /// Updates the CLI arguments for [path], writes them to `<group>/paths.json`, and restarts if active.
-  Future<void> updateArgs(String path, List<String> args) async {
-    final existing = state.services[path];
-    if (existing == null) return;
+  /// Updates CLI args, env vars, restart delay, and optional sandbox container settings for a worker.
+  Future<void> updateWorkerSettings(
+    String id, {
+    String? displayName,
+    required List<String> args,
+    required Map<String, String> env,
+    required int restartDelaySeconds,
+    required WorkerContainerConfig containerConfig,
+  }) async {
+    final existing = state.services[id];
+    if (existing == null || !existing.isWorker) return;
 
-    final cleaned = args
+    final cleanedArgs = args
         .map((a) => a.trim())
         .where((a) => a.isNotEmpty)
         .toList(growable: false);
-    final next = Map<String, ServiceItem>.of(state.services);
-    next[path] = existing.copyWith(args: cleaned);
-    state = state.copyWith(services: next);
 
-    await _pathsRepo.writeGroup(existing.group, next.values);
+    final wasContainerized = existing.isContainerizedWorker;
+    final nowContainerized = containerConfig.enabled;
+    final wasActive =
+        existing.status == .running || existing.status == .restarting;
 
-    if (existing.status == .running || existing.status == .restarting) {
-      unawaited(startService(path));
+    // Cleanly stop previous execution mode before switching modes.
+    if (!wasContainerized && nowContainerized) {
+      await _stopWorkerInternal(id);
+    } else if (wasContainerized && !nowContainerized) {
+      if (_dockerLogTargetId == id) {
+        _stopDockerLogStream();
+      }
+      final prevDir = existing.dockerComposeDir;
+      if (prevDir.isNotEmpty && Directory(prevDir).existsSync()) {
+        await _dockerService.composeDown(prevDir, removeVolumes: false);
+      }
     }
-  }
 
-  /// Selects [path] to display in the log viewer panel (or closes it if `null`).
-  void selectLog(String? path) {
-    if (path == null) {
-      state = state.copyWith(clearSelectedLog: true);
+    var updated = existing.copyWith(
+      displayName: displayName?.trim(),
+      clearDisplayName: displayName == null || displayName.trim().isEmpty,
+      args: cleanedArgs,
+      env: env,
+      restartDelaySeconds: restartDelaySeconds.clamp(0, 3600),
+      containerConfig: containerConfig,
+    );
+
+    if (nowContainerized) {
+      final dir = await _pathsRepo.writeWorkerSandbox(updated);
+      updated = updated.copyWith(sandboxDir: dir);
     } else {
-      state = state.copyWith(selectedLogPath: path);
+      updated = updated.copyWith(clearSandboxDir: true, clearStats: true);
+    }
+
+    final next = Map<String, ServiceItem>.of(state.services);
+    next[id] = updated;
+    state = state.copyWith(services: next);
+    await _pathsRepo.writeWorkers(next.values);
+
+    if (wasActive || (!wasContainerized && nowContainerized)) {
+      unawaited(startService(id));
     }
   }
 
-  /// Clears stored log lines for [path].
-  void clearLogs(String path) {
-    _updateItem(path, (item) => item.copyWith(logs: const []));
+  /// Starts a local host worker or brings up a Docker Compose stack (runner or sandbox worker).
+  Future<void> startService(String id) async {
+    final item = state.services[id];
+    if (item == null) return;
+    if (item.runsInDocker) {
+      if (item.isContainerizedWorker) {
+        final dir = await _pathsRepo.writeWorkerSandbox(item);
+        _updateItem(id, (cur) => cur.copyWith(sandboxDir: dir));
+      }
+      await _startDockerService(id, forceRecreate: true);
+    } else {
+      await _startWorker(id);
+    }
   }
 
-  /// Installs or uninstalls the login LaunchAgent.
+  /// Stops a local host worker or stops a Docker Compose stack.
+  Future<void> stopService(String id) async {
+    final item = state.services[id];
+    if (item == null) return;
+    if (item.runsInDocker) {
+      await _stopDockerService(id);
+    } else {
+      await _stopWorkerInternal(id);
+      _updateItem(id, (cur) {
+        return _appendLog(
+          cur.copyWith(status: .stopped, clearStartedAt: true),
+          'Stopped by user.',
+        );
+      });
+    }
+  }
+
+  /// Restarts a local host worker or Docker Compose stack.
+  Future<void> restartService(String id) async {
+    final item = state.services[id];
+    if (item == null) return;
+    if (item.runsInDocker) {
+      await _restartDockerService(id);
+    } else {
+      await _startWorker(id);
+    }
+  }
+
+  /// Pulls latest images and recreates a Docker runner or containerized worker stack.
+  Future<void> pullAndUpdateDockerService(String id) async {
+    final item = state.services[id];
+    if (item == null || !item.runsInDocker) return;
+
+    if (item.isContainerizedWorker) {
+      final dir = await _pathsRepo.writeWorkerSandbox(item);
+      _updateItem(id, (cur) => cur.copyWith(sandboxDir: dir));
+    } else if (item.runnerConfig case final cfg?) {
+      await _pathsRepo.writeRunner(cfg);
+    }
+
+    final composeDir = state.services[id]?.dockerComposeDir ?? '';
+    if (composeDir.isEmpty) return;
+
+    _updateItem(id, (cur) {
+      return _appendLog(
+        cur.copyWith(busy: true, status: .starting),
+        'docker compose pull && up -d --build başlatılıyor...',
+      );
+    });
+
+    final pullCode = await _dockerService.runComposeStreaming(
+      workingDir: composeDir,
+      args: const ['pull', '--ignore-buildable'],
+      onLog: (line) => _queueLog(id, line),
+    );
+    var exitCode = pullCode;
+    if (pullCode == 0) {
+      exitCode = await _dockerService.runComposeStreaming(
+        workingDir: composeDir,
+        args: const ['up', '-d', '--build', '--force-recreate', '--remove-orphans'],
+        onLog: (line) => _queueLog(id, line),
+      );
+    }
+    _flushPendingLogs();
+
+    _updateItem(
+      id,
+      (cur) => cur.copyWith(
+        busy: false,
+        status: exitCode == 0 ? .running : .error,
+      ),
+    );
+    await syncDockerStatus();
+    if (state.selectedLogId == id) {
+      _attachDockerLogStream(id);
+    }
+  }
+
+  /// Stops and permanently removes a worker from `paths.json` or tears down a Docker runner.
+  Future<void> removeService(String id) async {
+    final item = state.services[id];
+    if (item == null) return;
+
+    if (item.isWorker) {
+      if (item.isContainerizedWorker) {
+        if (_dockerLogTargetId == id) {
+          _stopDockerLogStream();
+        }
+        final composeDir = item.dockerComposeDir;
+        if (composeDir.isNotEmpty && Directory(composeDir).existsSync()) {
+          await _dockerService.composeDown(composeDir, removeVolumes: true);
+        }
+        await _pathsRepo.deleteWorkerSandboxDir(item.workerSandboxSlug);
+      } else {
+        await _stopWorkerInternal(id);
+      }
+      final next = Map<String, ServiceItem>.of(state.services)..remove(id);
+      state = state.copyWith(
+        services: next,
+        clearSelectedLog: state.selectedLogId == id,
+      );
+      await _pathsRepo.writeWorkers(next.values);
+      return;
+    }
+
+    _updateItem(id, (cur) {
+      return _appendLog(
+        cur.copyWith(busy: true),
+        'docker compose down -v ile siliniyor...',
+      );
+    });
+
+    if (_dockerLogTargetId == id) {
+      _stopDockerLogStream();
+    }
+
+    await _dockerService.composeDown(item.dockerComposeDir, removeVolumes: true);
+    if (item.runnerConfig case final cfg?) {
+      await _pathsRepo.deleteRunnerDir(cfg.name);
+    }
+
+    final next = Map<String, ServiceItem>.of(state.services)..remove(id);
+    state = state.copyWith(
+      services: next,
+      clearSelectedLog: state.selectedLogId == id,
+    );
+  }
+
+  /// Selects [id] in the log panel and attaches live Docker log streaming when needed.
+  void selectLog(String? id) {
+    if (id == null) {
+      _stopDockerLogStream();
+      state = state.copyWith(clearSelectedLog: true);
+      return;
+    }
+
+    state = state.copyWith(selectedLogId: id);
+    final item = state.services[id];
+    if (item != null && item.runsInDocker) {
+      _attachDockerLogStream(id);
+    } else {
+      _stopDockerLogStream();
+    }
+  }
+
+  /// Clears stored log lines for [id].
+  void clearLogs(String id) {
+    _pendingLogs.remove(id);
+    _updateItem(id, (item) => item.copyWith(logs: const []));
+  }
+
+  /// Opens `~/.kickstarter` in Finder.
+  Future<void> openBaseFolder() async {
+    await _pathsRepo.ensureStructure();
+    await _processService.openFolder(state.baseDir);
+  }
+
+  /// Installs or uninstalls the macOS login LaunchAgent.
   Future<String> toggleLaunchAgent() async {
     state = state.copyWith(busyAgent: true);
     try {
@@ -277,31 +507,329 @@ final class RunnerPod extends Notifier<RunnerState> {
     }
   }
 
-  Future<void> _stopInternal(String path) async {
-    _restartTimers.remove(path)?.cancel();
-    if (_processes.remove(path) case final proc?) {
+  Future<void> _startWorker(String id) async {
+    final existing = state.services[id];
+    if (existing == null) return;
+
+    _restartTimers.remove(id)?.cancel();
+    if (_workerProcesses.remove(id) case final prevProc?) {
+      await _processService.killProcessTree(prevProc);
+    }
+
+    if (!File(existing.path).existsSync()) {
+      _updateItem(id, (item) {
+        return _appendLog(
+          item.copyWith(status: .missing, clearStartedAt: true),
+          'File not found: ${existing.path}',
+        );
+      });
+      return;
+    }
+
+    final argsSuffix = existing.args.isEmpty
+        ? ''
+        : ' ${existing.args.join(' ')}';
+    _updateItem(id, (item) {
+      return _appendLog(
+        item.copyWith(status: .running, startedAt: .now()),
+        'Starting: ${existing.path}$argsSuffix',
+      );
+    });
+
+    try {
+      final proc = await _processService.startScript(
+        path: existing.path,
+        args: existing.args,
+        env: existing.env,
+        onLog: (line) => _queueLog(id, line),
+      );
+      if (proc == null) return;
+      _workerProcesses[id] = proc;
+
+      final code = await proc.exitCode;
+      if (_workerProcesses[id] != proc) return;
+      _workerProcesses.remove(id);
+
+      final currentItem = state.services[id];
+      if (currentItem == null || currentItem.status == .stopped) return;
+
+      final delay = currentItem.restartDelaySeconds;
+      if (delay <= 0) {
+        _updateItem(id, (item) {
+          return _appendLog(
+            item.copyWith(
+              status: .stopped,
+              clearStartedAt: true,
+              lastExitCode: code,
+            ),
+            'Exited with code $code. Auto-restart disabled.',
+          );
+        });
+        return;
+      }
+
+      _updateItem(id, (item) {
+        return _appendLog(
+          item.copyWith(
+            status: .restarting,
+            clearStartedAt: true,
+            lastExitCode: code,
+          ),
+          'Exited with code $code. Restarting in ${delay}s...',
+        );
+      });
+
+      _restartTimers[id] = Timer(Duration(seconds: delay), () {
+        if (state.services[id]?.status == .restarting) {
+          _updateItem(
+            id,
+            (item) => item.copyWith(restartCount: item.restartCount + 1),
+          );
+          unawaited(_startWorker(id));
+        }
+      });
+    } on Object catch (e) {
+      _workerProcesses.remove(id);
+      _updateItem(id, (item) {
+        return _appendLog(
+          item.copyWith(status: .error, clearStartedAt: true),
+          'Start failed: $e',
+        );
+      });
+    }
+  }
+
+  Future<void> _stopWorkerInternal(String id) async {
+    _restartTimers.remove(id)?.cancel();
+    if (_workerProcesses.remove(id) case final proc?) {
       await _processService.killProcessTree(proc);
     }
   }
 
-  void _updateItem(String path, ServiceItem Function(ServiceItem) updater) {
-    final existing = state.services[path];
+  Future<void> _startDockerService(
+    String id, {
+    bool forceRecreate = false,
+  }) async {
+    final item = state.services[id];
+    if (item == null) return;
+    final composeDir = item.dockerComposeDir;
+    if (composeDir.isEmpty) return;
+
+    _updateItem(id, (cur) {
+      return _appendLog(
+        cur.copyWith(busy: true, status: .starting),
+        forceRecreate
+            ? 'docker compose up -d --build --force-recreate başlatılıyor...'
+            : 'docker compose up -d --build başlatılıyor...',
+      );
+    });
+
+    final exitCode = await _dockerService.runComposeStreaming(
+      workingDir: composeDir,
+      args: [
+        'up',
+        '-d',
+        '--build',
+        if (forceRecreate) '--force-recreate',
+        '--remove-orphans',
+      ],
+      onLog: (line) => _queueLog(id, line),
+    );
+    _flushPendingLogs();
+
+    _updateItem(
+      id,
+      (cur) => cur.copyWith(
+        busy: false,
+        status: exitCode == 0 ? .running : .error,
+      ),
+    );
+    await syncDockerStatus();
+    if (state.selectedLogId == id) {
+      _attachDockerLogStream(id);
+    }
+  }
+
+  Future<void> _stopDockerService(String id) async {
+    final item = state.services[id];
+    if (item == null) return;
+    final composeDir = item.dockerComposeDir;
+    if (composeDir.isEmpty) return;
+
+    if (_dockerLogTargetId == id) {
+      _stopDockerLogStream();
+    }
+
+    _updateItem(id, (cur) {
+      return _appendLog(
+        cur.copyWith(busy: true),
+        'docker compose stop çalıştırılıyor...',
+      );
+    });
+
+    final res = await _dockerService.composeStop(composeDir);
+    _logProcessOutput(id, res);
+
+    _updateItem(
+      id,
+      (cur) => cur.copyWith(
+        busy: false,
+        status: .stopped,
+        clearStartedAt: true,
+        clearStats: true,
+      ),
+    );
+    await syncDockerStatus();
+  }
+
+  Future<void> _restartDockerService(String id) async {
+    final item = state.services[id];
+    if (item == null) return;
+    final composeDir = item.dockerComposeDir;
+    if (composeDir.isEmpty) return;
+
+    _updateItem(id, (cur) {
+      return _appendLog(
+        cur.copyWith(busy: true, status: .restarting),
+        'docker compose restart çalıştırılıyor...',
+      );
+    });
+
+    final res = await _dockerService.composeRestart(composeDir);
+    _logProcessOutput(id, res);
+
+    _updateItem(id, (cur) => cur.copyWith(busy: false));
+    await syncDockerStatus();
+    if (state.selectedLogId == id) {
+      _attachDockerLogStream(id);
+    }
+  }
+
+  void _attachDockerLogStream(String id) {
+    if (_dockerLogTargetId == id && _dockerLogProcess != null) return;
+    _stopDockerLogStream();
+
+    final item = state.services[id];
+    if (item == null || !item.runsInDocker) return;
+    final composeDir = item.dockerComposeDir;
+    if (composeDir.isEmpty) return;
+
+    _dockerLogTargetId = id;
+    _pendingLogs.remove(id);
+    _updateItem(id, (cur) => cur.copyWith(logs: const []));
+
+    unawaited(
+      _dockerService
+          .startLogStream(
+            workingDir: composeDir,
+            serviceName: item.dockerLogServiceName,
+            onLog: (line) {
+              if (_dockerLogTargetId != id) return;
+              _queueLog(id, line, stamped: false);
+            },
+          )
+          .then((proc) {
+            if (proc == null) return;
+            if (_dockerLogTargetId != id) {
+              proc.kill(.sigterm);
+              return;
+            }
+            _dockerLogProcess = proc;
+          })
+          .catchError((Object e) {
+            _updateItem(id, (cur) => _appendLog(cur, 'Log stream hatası: $e'));
+          }),
+    );
+  }
+
+  void _stopDockerLogStream() {
+    _dockerLogTargetId = null;
+    if (_dockerLogProcess case final proc?) {
+      _dockerLogProcess = null;
+      proc.kill(.sigterm);
+    }
+  }
+
+  void _logProcessOutput(String id, ProcessResult res) {
+    final out = (res.stdout as String).trim();
+    final err = (res.stderr as String).trim();
+    if (out.isNotEmpty) {
+      for (final line in out.split('\n')) {
+        if (line.trim().isNotEmpty) {
+          _updateItem(id, (cur) => _appendLog(cur, line));
+        }
+      }
+    }
+    if (err.isNotEmpty) {
+      for (final line in err.split('\n')) {
+        if (line.trim().isNotEmpty) {
+          _updateItem(id, (cur) => _appendLog(cur, line));
+        }
+      }
+    }
+  }
+
+  /// Buffers incoming log lines and flushes them in batches to avoid per-line UI rebuilds.
+  void _queueLog(String id, String line, {bool stamped = true}) {
+    final formatted = stamped ? '[${_timestamp()}] $line' : line;
+    final buf = _pendingLogs.putIfAbsent(id, () => <String>[]);
+    buf.add(formatted);
+    if (buf.length > _maxLogLines) {
+      buf.removeRange(0, buf.length - _maxLogLines);
+    }
+    _logFlushTimer ??= Timer(_logFlushInterval, _flushPendingLogs);
+  }
+
+  void _flushPendingLogs() {
+    _logFlushTimer?.cancel();
+    _logFlushTimer = null;
+    if (_pendingLogs.isEmpty) return;
+
+    final batch = Map<String, List<String>>.of(_pendingLogs);
+    _pendingLogs.clear();
+
+    final next = Map<String, ServiceItem>.of(state.services);
+    var changed = false;
+    for (final entry in batch.entries) {
+      final existing = next[entry.key];
+      if (existing == null || entry.value.isEmpty) continue;
+      final merged = [...existing.logs, ...entry.value];
+      if (merged.length > _maxLogLines) {
+        merged.removeRange(0, merged.length - _maxLogLines);
+      }
+      next[entry.key] = existing.copyWith(logs: merged);
+      changed = true;
+    }
+    if (changed) {
+      state = state.copyWith(services: next);
+    }
+  }
+
+  void _updateItem(String id, ServiceItem Function(ServiceItem) updater) {
+    final existing = state.services[id];
     if (existing == null) return;
     final next = Map<String, ServiceItem>.of(state.services);
-    next[path] = updater(existing);
+    next[id] = updater(existing);
     state = state.copyWith(services: next);
   }
 
-  ServiceItem _appendLog(ServiceItem item, String line) {
-    final now = DateTime.now();
-    final stamp =
-        '${now.hour.toString().padLeft(2, '0')}:'
-        '${now.minute.toString().padLeft(2, '0')}:'
-        '${now.second.toString().padLeft(2, '0')}';
-    final nextLogs = [...item.logs, '[$stamp] $line'];
-    if (nextLogs.length > 2000) {
-      nextLogs.removeRange(0, nextLogs.length - 2000);
+  ServiceItem _appendLog(
+    ServiceItem item,
+    String line, {
+    bool stamped = true,
+  }) {
+    final formatted = stamped ? '[${_timestamp()}] $line' : line;
+    final nextLogs = [...item.logs, formatted];
+    if (nextLogs.length > _maxLogLines) {
+      nextLogs.removeRange(0, nextLogs.length - _maxLogLines);
     }
     return item.copyWith(logs: nextLogs);
+  }
+
+  String _timestamp() {
+    final now = DateTime.now();
+    return '${now.hour.toString().padLeft(2, '0')}:'
+        '${now.minute.toString().padLeft(2, '0')}:'
+        '${now.second.toString().padLeft(2, '0')}';
   }
 }

@@ -14,36 +14,98 @@ String formatUptime(Duration duration) {
   return '${seconds}s';
 }
 
-/// Row card displaying a service's status badge, uptime, path, arguments, and action buttons.
+/// Pulse-style row card for host workers, containerized sandbox workers, and isolated Docker runners.
 final class ServiceRowCard extends StatelessWidget {
   const ServiceRowCard({
     required this.item,
-    required this.now,
     required this.isSelected,
     required this.onSelect,
     required this.onStart,
     required this.onStop,
-    required this.onUpdateArgs,
+    required this.onRestart,
     required this.onRemove,
+    this.onUpdateWorker,
+    this.onEditRunner,
+    this.onPullDocker,
     super.key,
   });
 
   final ServiceItem item;
-  final DateTime now;
   final bool isSelected;
   final VoidCallback onSelect;
   final VoidCallback onStart;
   final VoidCallback onStop;
-  final ValueChanged<List<String>> onUpdateArgs;
+  final VoidCallback onRestart;
   final VoidCallback onRemove;
+  final ValueChanged<WorkerSettingsResult>? onUpdateWorker;
+  final ValueChanged<DockerRunnerConfig>? onEditRunner;
+  final VoidCallback? onPullDocker;
 
-  Future<void> _showArgsDialog(BuildContext context) async {
-    final result = await showDialog<List<String>>(
+  Future<void> _openWorkerSettings(BuildContext context) async {
+    final result = await showDialog<WorkerSettingsResult>(
       context: context,
-      builder: (_) => _ServiceArgsDialog(item: item),
+      builder: (_) => WorkerSettingsDialog(item: item),
     );
     if (result != null) {
-      onUpdateArgs(result);
+      onUpdateWorker?.call(result);
+    }
+  }
+
+  Future<void> _openRunnerEdit(BuildContext context) async {
+    final cfg = item.runnerConfig;
+    if (cfg == null) return;
+    final result = await showDialog<DockerRunnerConfig>(
+      context: context,
+      builder: (_) => AddRunnerDialog(existing: cfg),
+    );
+    if (result != null) {
+      onEditRunner?.call(result);
+    }
+  }
+
+  Future<void> _confirmRemove(BuildContext context) async {
+    final title = item.isDockerRunner
+        ? 'Runner Silinsin mi?'
+        : 'Worker Kaldırılsın mı?';
+    final content = item.isDockerRunner
+        ? '${item.name} containerları ve volume’ları tamamen silinecek.'
+        : item.isContainerizedWorker
+        ? '${item.name} sandbox container’ı kaldırılacak ve listeden çıkarılacak (kaynak dosyalar silinmez).'
+        : '${item.name} listeden çıkarılacak (dosya diskten silinmez).';
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF111827),
+        shape: RoundedRectangleBorder(
+          borderRadius: .circular(12),
+          side: const BorderSide(color: Color(0xFF1E293B)),
+        ),
+        title: Text(
+          title,
+          style: const TextStyle(fontSize: 15, fontWeight: .w600),
+        ),
+        content: Text(
+          content,
+          style: const TextStyle(fontSize: 13, color: Color(0xFF94A3B8)),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('İptal'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFFDC2626),
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Sil'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      onRemove();
     }
   }
 
@@ -51,13 +113,24 @@ final class ServiceRowCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final (badgeColor, badgeText) = switch (item.status) {
       .running => (const Color(0xFF22C55E), 'Running'),
-      .restarting => (const Color(0xFFF59E0B), 'Restarting (10s)'),
+      .starting => (const Color(0xFF38BDF8), 'Starting...'),
+      .restarting => (const Color(0xFFF59E0B), 'Restarting'),
       .stopped => (const Color(0xFF64748B), 'Stopped'),
+      .error => (const Color(0xFFEF4444), 'Error'),
       .missing => (const Color(0xFFEF4444), 'Missing File'),
     };
 
-    final isActive = item.status == .running || item.status == .restarting;
-    final currentUptime = item.uptime(now);
+    final kindColor = item.isDockerRunner
+        ? const Color(0xFF38BDF8)
+        : item.isContainerizedWorker
+        ? const Color(0xFF10B981)
+        : const Color(0xFFA78BFA);
+
+    final isActive =
+        item.status == .running ||
+        item.status == .restarting ||
+        item.status == .starting;
+    final showUptime = item.status == .running && item.startedAt != null;
 
     return Material(
       color: isSelected ? const Color(0xFF1E293B) : const Color(0xFF152033),
@@ -77,13 +150,20 @@ final class ServiceRowCard extends StatelessWidget {
           padding: const .symmetric(horizontal: 16, vertical: 12),
           child: Row(
             children: [
-              DecoratedBox(
-                decoration: BoxDecoration(
-                  color: badgeColor,
-                  shape: .circle,
+              if (item.busy)
+                const SizedBox(
+                  width: 12,
+                  height: 12,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              else
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: badgeColor,
+                    shape: .circle,
+                  ),
+                  child: const SizedBox(width: 10, height: 10),
                 ),
-                child: const SizedBox(width: 10, height: 10),
-              ),
               const SizedBox(width: 14),
               Expanded(
                 child: Column(
@@ -91,6 +171,11 @@ final class ServiceRowCard extends StatelessWidget {
                   children: [
                     Row(
                       children: [
+                        _MiniTag(
+                          label: item.badgeLabel,
+                          color: kindColor,
+                        ),
+                        const SizedBox(width: 8),
                         Flexible(
                           child: Text(
                             item.name,
@@ -103,27 +188,8 @@ final class ServiceRowCard extends StatelessWidget {
                           ),
                         ),
                         const SizedBox(width: 8),
-                        DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: badgeColor.withValues(alpha: 0.15),
-                            borderRadius: .circular(6),
-                          ),
-                          child: Padding(
-                            padding: const .symmetric(
-                              horizontal: 8,
-                              vertical: 2,
-                            ),
-                            child: Text(
-                              badgeText,
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: .w600,
-                                color: badgeColor,
-                              ),
-                            ),
-                          ),
-                        ),
-                        if (currentUptime != null) ...[
+                        _MiniTag(label: badgeText, color: badgeColor),
+                        if (showUptime) ...[
                           const SizedBox(width: 8),
                           const Icon(
                             Icons.schedule_rounded,
@@ -131,11 +197,16 @@ final class ServiceRowCard extends StatelessWidget {
                             color: Color(0xFF94A3B8),
                           ),
                           const SizedBox(width: 4),
+                          _LiveUptimeText(startedAt: item.startedAt!),
+                        ],
+                        if (item.cpuPercent != null &&
+                            item.memoryUsage != null) ...[
+                          const SizedBox(width: 10),
                           Text(
-                            formatUptime(currentUptime),
+                            'CPU ${item.cpuPercent}  •  RAM ${item.memoryUsage}',
                             style: const TextStyle(
-                              fontSize: 12,
-                              color: Color(0xFF94A3B8),
+                              fontSize: 11,
+                              color: Color(0xFF38BDF8),
                               fontFamily: 'Menlo',
                             ),
                           ),
@@ -154,7 +225,7 @@ final class ServiceRowCard extends StatelessWidget {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      item.path,
+                      item.subtitle,
                       overflow: .ellipsis,
                       style: const TextStyle(
                         fontSize: 11,
@@ -162,33 +233,27 @@ final class ServiceRowCard extends StatelessWidget {
                         fontFamily: 'Menlo',
                       ),
                     ),
-                    if (item.args.isNotEmpty) ...[
+                    if (item.isWorker &&
+                        (item.args.isNotEmpty ||
+                            item.env.isNotEmpty ||
+                            item.isContainerizedWorker)) ...[
                       const SizedBox(height: 6),
                       Wrap(
                         spacing: 6,
                         runSpacing: 4,
                         children: [
                           for (final arg in item.args)
-                            DecoratedBox(
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF0F172A),
-                                borderRadius: .circular(4),
-                                border: .all(color: const Color(0xFF334155)),
-                              ),
-                              child: Padding(
-                                padding: const .symmetric(
-                                  horizontal: 6,
-                                  vertical: 2,
-                                ),
-                                child: Text(
-                                  arg,
-                                  style: const TextStyle(
-                                    fontSize: 11,
-                                    color: Color(0xFF38BDF8),
-                                    fontFamily: 'Menlo',
-                                  ),
-                                ),
-                              ),
+                            _ArgChip(text: arg, color: const Color(0xFF38BDF8)),
+                          if (item.env.isNotEmpty)
+                            _ArgChip(
+                              text: 'ENV (${item.env.length})',
+                              color: const Color(0xFFA78BFA),
+                            ),
+                          if (item.isContainerizedWorker)
+                            _ArgChip(
+                              text:
+                                  'EGRESS (${item.containerConfig.policy.allowedTargets.length})',
+                              color: const Color(0xFF10B981),
                             ),
                         ],
                       ),
@@ -196,36 +261,62 @@ final class ServiceRowCard extends StatelessWidget {
                   ],
                 ),
               ),
-              const SizedBox(width: 12),
-              OutlinedButton.icon(
-                onPressed: () => _showArgsDialog(context),
-                style: OutlinedButton.styleFrom(
-                  visualDensity: .compact,
-                  padding: const .symmetric(horizontal: 10, vertical: 6),
-                  side: BorderSide(
-                    color: item.args.isNotEmpty
-                        ? const Color(0xFF38BDF8).withValues(alpha: 0.5)
-                        : const Color(0xFF334155),
+              const SizedBox(width: 10),
+              if (item.runsInDocker)
+                IconButton(
+                  tooltip: 'Pull / Rebuild & Güncelle',
+                  onPressed: item.busy ? null : onPullDocker,
+                  icon: Icon(
+                    Icons.system_update_alt_rounded,
+                    size: 18,
+                    color: item.isContainerizedWorker
+                        ? const Color(0xFF10B981)
+                        : const Color(0xFF38BDF8),
                   ),
                 ),
-                icon: const Icon(
-                  Icons.add_rounded,
-                  size: 15,
-                  color: Color(0xFF38BDF8),
-                ),
-                label: Text(
-                  item.args.isEmpty ? 'Args' : 'Args (${item.args.length})',
-                  style: const TextStyle(
-                    fontSize: 12,
-                    color: Color(0xFFE2E8F0),
+              if (item.isDockerRunner)
+                IconButton(
+                  tooltip: 'Runner Düzenle',
+                  onPressed: item.busy ? null : () => _openRunnerEdit(context),
+                  icon: const Icon(
+                    Icons.tune_rounded,
+                    size: 18,
+                    color: Color(0xFF94A3B8),
+                  ),
+                )
+              else
+                OutlinedButton.icon(
+                  onPressed: item.busy
+                      ? null
+                      : () => _openWorkerSettings(context),
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: .compact,
+                    padding: const .symmetric(horizontal: 10, vertical: 6),
+                    side: BorderSide(
+                      color: item.isContainerizedWorker
+                          ? const Color(0xFF10B981).withValues(alpha: 0.5)
+                          : (item.args.isNotEmpty || item.env.isNotEmpty)
+                          ? const Color(0xFFA78BFA).withValues(alpha: 0.5)
+                          : const Color(0xFF334155),
+                    ),
+                  ),
+                  icon: Icon(
+                    Icons.tune_rounded,
+                    size: 14,
+                    color: item.isContainerizedWorker
+                        ? const Color(0xFF10B981)
+                        : const Color(0xFFA78BFA),
+                  ),
+                  label: const Text(
+                    'Ayarlar',
+                    style: TextStyle(fontSize: 12, color: Color(0xFFE2E8F0)),
                   ),
                 ),
-              ),
               const SizedBox(width: 4),
               if (isActive)
                 IconButton(
-                  tooltip: 'Stop',
-                  onPressed: onStop,
+                  tooltip: 'Durdur',
+                  onPressed: item.busy ? null : onStop,
                   icon: const Icon(
                     Icons.stop_circle_outlined,
                     color: Color(0xFFF87171),
@@ -233,16 +324,16 @@ final class ServiceRowCard extends StatelessWidget {
                 )
               else
                 IconButton(
-                  tooltip: 'Start',
-                  onPressed: onStart,
+                  tooltip: 'Başlat',
+                  onPressed: item.busy ? null : onStart,
                   icon: const Icon(
                     Icons.play_circle_outline_rounded,
                     color: Color(0xFF4ADE80),
                   ),
                 ),
               IconButton(
-                tooltip: 'Restart',
-                onPressed: onStart,
+                tooltip: 'Yeniden Başlat',
+                onPressed: item.busy ? null : onRestart,
                 icon: const Icon(
                   Icons.restart_alt_rounded,
                   color: Color(0xFF94A3B8),
@@ -250,8 +341,8 @@ final class ServiceRowCard extends StatelessWidget {
                 ),
               ),
               IconButton(
-                tooltip: 'Remove from paths',
-                onPressed: onRemove,
+                tooltip: 'Sil',
+                onPressed: item.busy ? null : () => _confirmRemove(context),
                 icon: const Icon(
                   Icons.delete_outline_rounded,
                   color: Color(0xFF64748B),
@@ -266,217 +357,102 @@ final class ServiceRowCard extends StatelessWidget {
   }
 }
 
-final class _ServiceArgsDialog extends StatefulWidget {
-  const _ServiceArgsDialog({required this.item});
+final class _MiniTag extends StatelessWidget {
+  const _MiniTag({required this.label, required this.color});
 
-  final ServiceItem item;
+  final String label;
+  final Color color;
 
   @override
-  State<_ServiceArgsDialog> createState() => _ServiceArgsDialogState();
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.15),
+        borderRadius: .circular(6),
+      ),
+      child: Padding(
+        padding: const .symmetric(horizontal: 7, vertical: 2),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 10,
+            fontWeight: .w700,
+            color: color,
+            letterSpacing: 0.3,
+          ),
+        ),
+      ),
+    );
+  }
 }
 
-final class _ServiceArgsDialogState extends State<_ServiceArgsDialog> {
-  late final List<String> _args;
-  final TextEditingController _controller = TextEditingController();
-  final FocusNode _focusNode = FocusNode();
+final class _ArgChip extends StatelessWidget {
+  const _ArgChip({required this.text, required this.color});
+
+  final String text;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: const Color(0xFF0F172A),
+        borderRadius: .circular(4),
+        border: .all(color: const Color(0xFF334155)),
+      ),
+      child: Padding(
+        padding: const .symmetric(horizontal: 6, vertical: 2),
+        child: Text(
+          text,
+          style: TextStyle(
+            fontSize: 11,
+            color: color,
+            fontFamily: 'Menlo',
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Self-ticking uptime label so 1-second updates stay isolated from the rest of the UI tree.
+final class _LiveUptimeText extends StatefulWidget {
+  const _LiveUptimeText({required this.startedAt});
+
+  final DateTime startedAt;
+
+  @override
+  State<_LiveUptimeText> createState() => _LiveUptimeTextState();
+}
+
+final class _LiveUptimeTextState extends State<_LiveUptimeText> {
+  Timer? _timer;
 
   @override
   void initState() {
     super.initState();
-    _args = List<String>.of(widget.item.args);
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
   }
 
   @override
   void dispose() {
-    _controller.dispose();
-    _focusNode.dispose();
+    _timer?.cancel();
     super.dispose();
-  }
-
-  void _addCurrentInput() {
-    final raw = _controller.text.trim();
-    if (raw.isEmpty) return;
-    final parts = _splitShellArgs(raw);
-    if (parts.isEmpty) return;
-    setState(() {
-      _args.addAll(parts);
-      _controller.clear();
-    });
-    _focusNode.requestFocus();
-  }
-
-  List<String> _splitShellArgs(String input) {
-    final result = <String>[];
-    final current = StringBuffer();
-    String? quote;
-
-    for (var i = 0; i < input.length; i++) {
-      final char = input[i];
-      if (quote != null) {
-        if (char == quote) {
-          quote = null;
-        } else {
-          current.write(char);
-        }
-      } else if (char == '"' || char == "'") {
-        quote = char;
-      } else if (char == ' ' || char == '\t') {
-        if (current.isNotEmpty) {
-          result.add(current.toString());
-          current.clear();
-        }
-      } else {
-        current.write(char);
-      }
-    }
-    if (current.isNotEmpty) {
-      result.add(current.toString());
-    }
-    return result;
-  }
-
-  void _save() {
-    if (_controller.text.trim().isNotEmpty) {
-      _addCurrentInput();
-    }
-    Navigator.of(context).pop(_args);
   }
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      backgroundColor: const Color(0xFF111827),
-      shape: RoundedRectangleBorder(
-        borderRadius: .circular(12),
-        side: const BorderSide(color: Color(0xFF1E293B)),
+    final diff = DateTime.now().difference(widget.startedAt);
+    final safe = diff.isNegative ? Duration.zero : diff;
+    return Text(
+      formatUptime(safe),
+      style: const TextStyle(
+        fontSize: 12,
+        color: Color(0xFF94A3B8),
+        fontFamily: 'Menlo',
       ),
-      title: Column(
-        crossAxisAlignment: .start,
-        children: [
-          const Text(
-            'Arguments / Parameters',
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: .w600,
-              color: Colors.white,
-            ),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            widget.item.name,
-            style: const TextStyle(
-              fontSize: 12,
-              fontFamily: 'Menlo',
-              color: Color(0xFF94A3B8),
-            ),
-          ),
-        ],
-      ),
-      content: SizedBox(
-        width: 440,
-        child: Column(
-          mainAxisSize: .min,
-          crossAxisAlignment: .stretch,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _controller,
-                    focusNode: _focusNode,
-                    autofocus: true,
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontFamily: 'Menlo',
-                      color: Colors.white,
-                    ),
-                    decoration: InputDecoration(
-                      hintText: 'e.g. --port 8080 --env prod',
-                      hintStyle: const TextStyle(
-                        fontSize: 12,
-                        color: Color(0xFF64748B),
-                      ),
-                      isDense: true,
-                      filled: true,
-                      fillColor: const Color(0xFF0F172A),
-                      border: OutlineInputBorder(
-                        borderRadius: .circular(8),
-                        borderSide: const BorderSide(color: Color(0xFF334155)),
-                      ),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: .circular(8),
-                        borderSide: const BorderSide(color: Color(0xFF334155)),
-                      ),
-                    ),
-                    onSubmitted: (_) => _addCurrentInput(),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                FilledButton.tonalIcon(
-                  onPressed: _addCurrentInput,
-                  icon: const Icon(Icons.add_rounded, size: 16),
-                  label: const Text('Add'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 14),
-            if (_args.isEmpty)
-              const Padding(
-                padding: .symmetric(vertical: 12),
-                child: Text(
-                  'No arguments configured.',
-                  style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
-                ),
-              )
-            else
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  for (var i = 0; i < _args.length; i++)
-                    InputChip(
-                      label: Text(
-                        _args[i],
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontFamily: 'Menlo',
-                          color: Color(0xFFE2E8F0),
-                        ),
-                      ),
-                      backgroundColor: const Color(0xFF1E293B),
-                      side: const BorderSide(color: Color(0xFF334155)),
-                      deleteIconColor: const Color(0xFF94A3B8),
-                      onDeleted: () {
-                        setState(() {
-                          _args.removeAt(i);
-                        });
-                      },
-                    ),
-                ],
-              ),
-          ],
-        ),
-      ),
-      actions: [
-        if (_args.isNotEmpty)
-          TextButton(
-            onPressed: () {
-              setState(_args.clear);
-            },
-            child: const Text(
-              'Clear All',
-              style: TextStyle(color: Color(0xFFF87171)),
-            ),
-          ),
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          onPressed: _save,
-          child: const Text('Save'),
-        ),
-      ],
     );
   }
 }

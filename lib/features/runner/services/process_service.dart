@@ -54,10 +54,11 @@ final class ProcessService {
     await Process.run('/usr/bin/open', ['-t', filePath]);
   }
 
-  /// Starts [path] with optional [args] under `/bin/zsh` after sourcing `~/.zprofile`.
+  /// Starts [path] with optional [args] and [env] under `/bin/zsh` after sourcing `~/.zprofile`.
   Future<Process?> startScript({
     required String path,
     List<String> args = const [],
+    Map<String, String> env = const {},
     required void Function(String line) onLog,
   }) async {
     const script = r'''
@@ -82,6 +83,8 @@ fi
         'PATH':
             '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${Platform.environment['PATH'] ?? ''}',
         'PYTHONUNBUFFERED': '1',
+        'CONTAINERIZED': 'false',
+        ...env,
       },
     );
 
