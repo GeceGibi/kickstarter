@@ -8,7 +8,7 @@ final class RunnerPod extends Notifier<RunnerState> {
   static const int _maxLogLines = 800;
   static const Duration _logFlushInterval = Duration(milliseconds: 150);
 
-  final Map<String, Process> _workerProcesses = {};
+  final Map<String, Process> _hostProcesses = {};
   final Map<String, Timer> _restartTimers = {};
   final Map<String, List<String>> _pendingLogs = {};
   Timer? _logFlushTimer;
@@ -41,8 +41,8 @@ final class RunnerPod extends Notifier<RunnerState> {
       for (final timer in _restartTimers.values) {
         timer.cancel();
       }
-      for (final proc in _workerProcesses.values) {
-        unawaited(_processService.killProcessTree(proc));
+      for (final proc in _hostProcesses.values) {
+        unawaited(_processService.killProcessTree(proc, gracefulRootFirst: true));
       }
       _stopDockerLogStream();
     });
@@ -72,8 +72,8 @@ final class RunnerPod extends Notifier<RunnerState> {
         .toList();
     for (final id in removed) {
       final item = current[id];
-      if (item != null && item.isHostWorker) {
-        await _stopWorkerInternal(id);
+      if (item != null && item.runsOnHost) {
+        await _stopHostProcessInternal(id, gracefulRootFirst: item.isHostRunner);
       }
       if (_dockerLogTargetId == id) {
         _stopDockerLogStream();
@@ -81,7 +81,7 @@ final class RunnerPod extends Notifier<RunnerState> {
       current.remove(id);
     }
 
-    final addedHostWorkers = <String>[];
+    final addedHostServices = <String>[];
     for (final item in configured) {
       if (current[item.id] case final existing?) {
         current[item.id] = existing.copyWith(
@@ -97,8 +97,8 @@ final class RunnerPod extends Notifier<RunnerState> {
         );
       } else {
         current[item.id] = item;
-        if (item.isHostWorker) {
-          addedHostWorkers.add(item.id);
+        if (item.runsOnHost) {
+          addedHostServices.add(item.id);
         }
       }
     }
@@ -111,7 +111,7 @@ final class RunnerPod extends Notifier<RunnerState> {
       clearSelectedLog: clearSelected,
     );
 
-    for (final id in addedHostWorkers) {
+    for (final id in addedHostServices) {
       unawaited(startService(id));
     }
 
@@ -211,9 +211,9 @@ final class RunnerPod extends Notifier<RunnerState> {
     }
   }
 
-  /// Creates an isolated Docker DinD runner config on disk and starts its compose stack.
-  Future<String?> addDockerRunner(DockerRunnerConfig rawConfig) async {
-    final sanitized = DockerRunnerConfig.sanitizeName(rawConfig.name);
+  /// Creates a GitHub Actions runner config (containerized or host) on disk and starts it.
+  Future<String?> addRunner(RunnerConfig rawConfig) async {
+    final sanitized = RunnerConfig.sanitizeName(rawConfig.name);
     if (sanitized.isEmpty) return 'Geçersiz runner adı.';
     final id = 'runner:$sanitized';
     if (state.services.containsKey(id)) {
@@ -229,29 +229,47 @@ final class RunnerPod extends Notifier<RunnerState> {
     return null;
   }
 
-  /// Updates an existing Docker runner configuration and recreates its containers if running.
-  Future<String?> updateDockerRunner(
+  /// Updates an existing runner configuration, handling container ↔ host mode switches cleanly.
+  Future<String?> updateRunner(
     String id,
-    DockerRunnerConfig rawConfig,
+    RunnerConfig rawConfig,
   ) async {
     final existing = state.services[id];
-    if (existing == null || !existing.isDockerRunner) return 'Runner bulunamadı.';
+    if (existing == null || !existing.isRunner) return 'Runner bulunamadı.';
+
+    final wasContainerized = existing.isContainerizedRunner;
+    final nowContainerized = rawConfig.containerized;
+    final wasActive =
+        existing.status == .running || existing.status == .restarting;
+
+    if (wasContainerized && !nowContainerized) {
+      if (_dockerLogTargetId == id) {
+        _stopDockerLogStream();
+      }
+      if (existing.path.isNotEmpty &&
+          File('${existing.path}/docker-compose.yml').existsSync()) {
+        await _dockerService.composeDown(existing.path, removeVolumes: true);
+      }
+    } else if (!wasContainerized && nowContainerized) {
+      await _stopHostProcessInternal(id, gracefulRootFirst: true);
+    }
 
     final config = rawConfig.copyWith(name: existing.runnerConfig!.name);
     final updated = await _pathsRepo.writeRunner(config);
-    final wasActive =
-        existing.status == .running || existing.status == .restarting;
 
     _updateItem(
       id,
       (item) => _appendLog(
-        item.copyWith(runnerConfig: updated.runnerConfig),
-        'Runner konfigürasyonu ve güvenlik politikası güncellendi.',
+        item.copyWith(
+          runnerConfig: updated.runnerConfig,
+          clearStats: !nowContainerized,
+        ),
+        'Runner konfigürasyonu güncellendi.',
       ),
     );
 
-    if (wasActive) {
-      unawaited(_startDockerService(id, forceRecreate: true));
+    if (wasActive || wasContainerized != nowContainerized) {
+      unawaited(startService(id));
     }
     return null;
   }
@@ -280,7 +298,7 @@ final class RunnerPod extends Notifier<RunnerState> {
 
     // Cleanly stop previous execution mode before switching modes.
     if (!wasContainerized && nowContainerized) {
-      await _stopWorkerInternal(id);
+      await _stopHostProcessInternal(id);
     } else if (wasContainerized && !nowContainerized) {
       if (_dockerLogTargetId == id) {
         _stopDockerLogStream();
@@ -317,7 +335,7 @@ final class RunnerPod extends Notifier<RunnerState> {
     }
   }
 
-  /// Starts a local host worker or brings up a Docker Compose stack (runner or sandbox worker).
+  /// Starts a local host service (worker or host runner) or brings up a Docker Compose stack.
   Future<void> startService(String id) async {
     final item = state.services[id];
     if (item == null) return;
@@ -327,19 +345,21 @@ final class RunnerPod extends Notifier<RunnerState> {
         _updateItem(id, (cur) => cur.copyWith(sandboxDir: dir));
       }
       await _startDockerService(id, forceRecreate: true);
+    } else if (item.isHostRunner) {
+      await _startHostRunner(id);
     } else {
       await _startWorker(id);
     }
   }
 
-  /// Stops a local host worker or stops a Docker Compose stack.
+  /// Stops a local host service or stops a Docker Compose stack.
   Future<void> stopService(String id) async {
     final item = state.services[id];
     if (item == null) return;
     if (item.runsInDocker) {
       await _stopDockerService(id);
     } else {
-      await _stopWorkerInternal(id);
+      await _stopHostProcessInternal(id, gracefulRootFirst: item.isHostRunner);
       _updateItem(id, (cur) {
         return _appendLog(
           cur.copyWith(status: .stopped, clearStartedAt: true),
@@ -349,12 +369,14 @@ final class RunnerPod extends Notifier<RunnerState> {
     }
   }
 
-  /// Restarts a local host worker or Docker Compose stack.
+  /// Restarts a local host service or Docker Compose stack.
   Future<void> restartService(String id) async {
     final item = state.services[id];
     if (item == null) return;
     if (item.runsInDocker) {
       await _restartDockerService(id);
+    } else if (item.isHostRunner) {
+      await _startHostRunner(id);
     } else {
       await _startWorker(id);
     }
@@ -426,7 +448,7 @@ final class RunnerPod extends Notifier<RunnerState> {
         }
         await _pathsRepo.deleteWorkerSandboxDir(item.workerSandboxSlug);
       } else {
-        await _stopWorkerInternal(id);
+        await _stopHostProcessInternal(id);
       }
       final next = Map<String, ServiceItem>.of(state.services)..remove(id);
       state = state.copyWith(
@@ -440,15 +462,23 @@ final class RunnerPod extends Notifier<RunnerState> {
     _updateItem(id, (cur) {
       return _appendLog(
         cur.copyWith(busy: true),
-        'docker compose down -v ile siliniyor...',
+        item.isHostRunner
+            ? 'Host runner durdurulup siliniyor...'
+            : 'docker compose down -v ile siliniyor...',
       );
     });
 
-    if (_dockerLogTargetId == id) {
-      _stopDockerLogStream();
+    if (item.isHostRunner) {
+      await _stopHostProcessInternal(id, gracefulRootFirst: true);
+    } else {
+      if (_dockerLogTargetId == id) {
+        _stopDockerLogStream();
+      }
+      await _dockerService.composeDown(
+        item.dockerComposeDir,
+        removeVolumes: true,
+      );
     }
-
-    await _dockerService.composeDown(item.dockerComposeDir, removeVolumes: true);
     if (item.runnerConfig case final cfg?) {
       await _pathsRepo.deleteRunnerDir(cfg.name);
     }
@@ -507,12 +537,77 @@ final class RunnerPod extends Notifier<RunnerState> {
     }
   }
 
+  Future<void> _startHostRunner(String id) async {
+    final existing = state.services[id];
+    if (existing == null || !existing.isHostRunner) return;
+
+    _restartTimers.remove(id)?.cancel();
+    if (_hostProcesses.remove(id) case final prevProc?) {
+      await _processService.killProcessTree(prevProc, gracefulRootFirst: true);
+    }
+
+    await _pathsRepo.ensureSandboxAssets();
+    _updateItem(id, (item) {
+      return _appendLog(
+        item.copyWith(status: .running, startedAt: .now(), clearStats: true),
+        'Starting native macOS host runner: ${existing.name}',
+      );
+    });
+
+    try {
+      final proc = await _processService.startScript(
+        path: _pathsRepo.hostRunnerScriptPath,
+        args: [existing.path],
+        env: {'KS_RUNNER_BIN_DIR': _pathsRepo.runnerBinDir},
+        onLog: (line) => _queueLog(id, line),
+      );
+      if (proc == null) return;
+      _hostProcesses[id] = proc;
+
+      final code = await proc.exitCode;
+      if (_hostProcesses[id] != proc) return;
+      _hostProcesses.remove(id);
+
+      final currentItem = state.services[id];
+      if (currentItem == null || currentItem.status == .stopped) return;
+
+      _updateItem(id, (item) {
+        return _appendLog(
+          item.copyWith(
+            status: .restarting,
+            clearStartedAt: true,
+            lastExitCode: code,
+          ),
+          'Host runner exited with code $code. Restarting in 5s...',
+        );
+      });
+
+      _restartTimers[id] = Timer(const Duration(seconds: 5), () {
+        if (state.services[id]?.status == .restarting) {
+          _updateItem(
+            id,
+            (item) => item.copyWith(restartCount: item.restartCount + 1),
+          );
+          unawaited(_startHostRunner(id));
+        }
+      });
+    } on Object catch (e) {
+      _hostProcesses.remove(id);
+      _updateItem(id, (item) {
+        return _appendLog(
+          item.copyWith(status: .error, clearStartedAt: true),
+          'Host runner start failed: $e',
+        );
+      });
+    }
+  }
+
   Future<void> _startWorker(String id) async {
     final existing = state.services[id];
     if (existing == null) return;
 
     _restartTimers.remove(id)?.cancel();
-    if (_workerProcesses.remove(id) case final prevProc?) {
+    if (_hostProcesses.remove(id) case final prevProc?) {
       await _processService.killProcessTree(prevProc);
     }
 
@@ -544,11 +639,11 @@ final class RunnerPod extends Notifier<RunnerState> {
         onLog: (line) => _queueLog(id, line),
       );
       if (proc == null) return;
-      _workerProcesses[id] = proc;
+      _hostProcesses[id] = proc;
 
       final code = await proc.exitCode;
-      if (_workerProcesses[id] != proc) return;
-      _workerProcesses.remove(id);
+      if (_hostProcesses[id] != proc) return;
+      _hostProcesses.remove(id);
 
       final currentItem = state.services[id];
       if (currentItem == null || currentItem.status == .stopped) return;
@@ -589,7 +684,7 @@ final class RunnerPod extends Notifier<RunnerState> {
         }
       });
     } on Object catch (e) {
-      _workerProcesses.remove(id);
+      _hostProcesses.remove(id);
       _updateItem(id, (item) {
         return _appendLog(
           item.copyWith(status: .error, clearStartedAt: true),
@@ -599,10 +694,16 @@ final class RunnerPod extends Notifier<RunnerState> {
     }
   }
 
-  Future<void> _stopWorkerInternal(String id) async {
+  Future<void> _stopHostProcessInternal(
+    String id, {
+    bool gracefulRootFirst = false,
+  }) async {
     _restartTimers.remove(id)?.cancel();
-    if (_workerProcesses.remove(id) case final proc?) {
-      await _processService.killProcessTree(proc);
+    if (_hostProcesses.remove(id) case final proc?) {
+      await _processService.killProcessTree(
+        proc,
+        gracefulRootFirst: gracefulRootFirst,
+      );
     }
   }
 

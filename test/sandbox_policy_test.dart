@@ -96,7 +96,7 @@ void main() {
     });
 
     test('generates egress-guarded Docker Runner stack with auto-included registry and opt-in host access', () async {
-      const cfg = DockerRunnerConfig(
+      const cfg = RunnerConfig(
         name: 'mn-saas',
         scope: .org,
         target: 'MN-SaaS',
@@ -123,6 +123,54 @@ void main() {
 
       final meta = await File(repo.runnerMetadataPath('mn-saas')).readAsString();
       expect(meta, isNot(contains('ghp_testtoken')));
+      expect(meta, contains('"containerized": true'));
+    });
+
+    test('persists native macOS host runner without compose file and materializes host runner script', () async {
+      const cfg = RunnerConfig(
+        name: 'mobile-build',
+        scope: .repo,
+        target: 'https://github.com/org/mobile-app',
+        token: 'github_pat_secret',
+        labels: 'self-hosted,macOS,ARM64',
+        containerized: false,
+        ephemeral: true,
+      );
+
+      final item = await repo.writeRunner(cfg);
+      expect(item.isRunner, isTrue);
+      expect(item.isHostRunner, isTrue);
+      expect(item.runsInDocker, isFalse);
+      expect(item.runsOnHost, isTrue);
+      expect(File(repo.runnerComposePath('mobile-build')).existsSync(), isFalse);
+      expect(File(repo.hostRunnerScriptPath).existsSync(), isTrue);
+
+      final envContent = await File(repo.runnerEnvPath('mobile-build')).readAsString();
+      expect(envContent, contains('RUNNER_SCOPE=repo'));
+      expect(envContent, contains('REPO_URL=https://github.com/org/mobile-app'));
+      expect(envContent, contains('EPHEMERAL=true'));
+      expect(envContent, isNot(contains('REGISTRY_URL')));
+
+      final reloaded = await repo.readRunners();
+      expect(reloaded, hasLength(1));
+      expect(reloaded.first.isHostRunner, isTrue);
+      expect(reloaded.first.runnerConfig?.containerized, isFalse);
+      expect(reloaded.first.runnerConfig?.ephemeral, isTrue);
+    });
+
+    test('blocks OrbStack 0.0.0.0/8 host gateway and IPv6 ULA on both egress and DinD firewalls', () async {
+      await repo.ensureSandboxAssets();
+      final egressScript = await File('${repo.egressBuildDir}/ks-egress-guard.sh').readAsString();
+      final dindScript = await File(repo.dindEntrypointPath).readAsString();
+
+      for (final script in [egressScript, dindScript]) {
+        expect(script, contains('0.0.0.0/8'));
+        expect(script, contains('100.64.0.0/10'));
+        expect(script, contains('host.orb.internal'));
+        expect(script, contains('::ffff:0:0/96'));
+        expect(script, contains('fc00::/7'));
+      }
+      expect(dindScript, contains('apply_policy_v6 DOCKER-USER'));
     });
   });
 }

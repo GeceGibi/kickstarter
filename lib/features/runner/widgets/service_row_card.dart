@@ -38,7 +38,7 @@ final class ServiceRowCard extends StatelessWidget {
   final VoidCallback onRestart;
   final VoidCallback onRemove;
   final ValueChanged<WorkerSettingsResult>? onUpdateWorker;
-  final ValueChanged<DockerRunnerConfig>? onEditRunner;
+  final ValueChanged<RunnerConfig>? onEditRunner;
   final VoidCallback? onPullDocker;
 
   Future<void> _openWorkerSettings(BuildContext context) async {
@@ -54,7 +54,7 @@ final class ServiceRowCard extends StatelessWidget {
   Future<void> _openRunnerEdit(BuildContext context) async {
     final cfg = item.runnerConfig;
     if (cfg == null) return;
-    final result = await showDialog<DockerRunnerConfig>(
+    final result = await showDialog<RunnerConfig>(
       context: context,
       builder: (_) => AddRunnerDialog(existing: cfg),
     );
@@ -64,10 +64,12 @@ final class ServiceRowCard extends StatelessWidget {
   }
 
   Future<void> _confirmRemove(BuildContext context) async {
-    final title = item.isDockerRunner
+    final title = item.isRunner
         ? 'Runner Silinsin mi?'
         : 'Worker Kaldırılsın mı?';
-    final content = item.isDockerRunner
+    final content = item.isHostRunner
+        ? '${item.name} host runner’ı GitHub’dan ayrılıp çalışma dizini silinecek.'
+        : item.isRunner
         ? '${item.name} containerları ve volume’ları tamamen silinecek.'
         : item.isContainerizedWorker
         ? '${item.name} sandbox container’ı kaldırılacak ve listeden çıkarılacak (kaynak dosyalar silinmez).'
@@ -120,7 +122,9 @@ final class ServiceRowCard extends StatelessWidget {
       .missing => (const Color(0xFFEF4444), 'Missing File'),
     };
 
-    final kindColor = item.isDockerRunner
+    final kindColor = item.isHostRunner
+        ? const Color(0xFFF59E0B)
+        : item.isRunner
         ? const Color(0xFF38BDF8)
         : item.isContainerizedWorker
         ? const Color(0xFF10B981)
@@ -274,7 +278,7 @@ final class ServiceRowCard extends StatelessWidget {
                         : const Color(0xFF38BDF8),
                   ),
                 ),
-              if (item.isDockerRunner)
+              if (item.isRunner)
                 IconButton(
                   tooltip: 'Runner Düzenle',
                   onPressed: item.busy ? null : () => _openRunnerEdit(context),

@@ -5,12 +5,12 @@ final class RunnerScreen extends ConsumerWidget {
   const RunnerScreen({super.key});
 
   Future<void> _openAddRunner(BuildContext context, WidgetRef ref) async {
-    final config = await showDialog<DockerRunnerConfig>(
+    final config = await showDialog<RunnerConfig>(
       context: context,
       builder: (_) => const AddRunnerDialog(),
     );
     if (config == null) return;
-    final error = await ref.read(runnerPod.notifier).addDockerRunner(config);
+    final error = await ref.read(runnerPod.notifier).addRunner(config);
     if (error != null && context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(error)),
@@ -84,7 +84,7 @@ final class RunnerScreen extends ConsumerWidget {
                                     containerConfig: res.containerConfig,
                                   ),
                               onEditRunner: (cfg) async {
-                                final err = await notifier.updateDockerRunner(
+                                final err = await notifier.updateRunner(
                                   item.id,
                                   cfg,
                                 );

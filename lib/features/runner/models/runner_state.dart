@@ -38,13 +38,13 @@ final class RunnerState {
     .all => allServices,
     .workers => allServices.where((s) => s.isWorker).toList(growable: false),
     .runners => allServices
-        .where((s) => s.isDockerRunner)
+        .where((s) => s.isRunner)
         .toList(growable: false),
   };
 
   int get workerCount => services.values.where((s) => s.isWorker).length;
 
-  int get runnerCount => services.values.where((s) => s.isDockerRunner).length;
+  int get runnerCount => services.values.where((s) => s.isRunner).length;
 
   int get runningCount =>
       services.values.where((s) => s.status == .running).length;

@@ -101,8 +101,20 @@ fi
     return proc;
   }
 
-  /// Terminates [proc] and all of its descendant processes.
-  Future<void> killProcessTree(Process proc) async {
+  /// Terminates [proc] gracefully (optionally letting root handle SIGTERM first) and cleans up descendants.
+  Future<void> killProcessTree(
+    Process proc, {
+    bool gracefulRootFirst = false,
+  }) async {
+    if (gracefulRootFirst) {
+      proc.kill(.sigterm);
+      try {
+        await proc.exitCode.timeout(const Duration(seconds: 6));
+        return;
+      } on TimeoutException {
+        // Fall through to terminate lingering child processes.
+      }
+    }
     await _killChildren(proc.pid);
     proc.kill(.sigterm);
   }

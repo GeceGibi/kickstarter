@@ -3,11 +3,11 @@ part of 'models.dart';
 /// Type of managed service in Kickstarter.
 enum ServiceKind {
   worker,
-  dockerRunner;
+  runner;
 
   String get badgeLabel => switch (this) {
     .worker => 'WORKER',
-    .dockerRunner => 'RUNNER',
+    .runner => 'RUNNER',
   };
 }
 
@@ -225,15 +225,16 @@ final class WorkerContainerConfig {
   }
 }
 
-/// Configuration for an isolated Docker-in-Docker GitHub Actions runner.
-final class DockerRunnerConfig {
-  const DockerRunnerConfig({
+/// Configuration for a GitHub Actions runner (isolated Docker DinD container or native macOS host).
+final class RunnerConfig {
+  const RunnerConfig({
     required this.name,
     required this.scope,
     required this.target,
     this.token = '',
     this.labels = 'self-hosted,linux,x64',
     this.registry = '100.84.216.95:5000',
+    this.containerized = true,
     this.ephemeral = true,
     this.policy = const ContainerPolicy(),
   });
@@ -244,6 +245,7 @@ final class DockerRunnerConfig {
   final String token;
   final String labels;
   final String registry;
+  final bool containerized;
   final bool ephemeral;
   final ContainerPolicy policy;
 
@@ -274,44 +276,52 @@ final class DockerRunnerConfig {
     'scope': scope.envValue,
     'target': target,
     'labels': labels,
-    'registry': registry,
+    'containerized': containerized,
     'ephemeral': ephemeral,
-    'policy': policy.toJson(),
+    if (containerized) 'registry': registry,
+    if (containerized) 'policy': policy.toJson(),
   };
 
-  static DockerRunnerConfig fromMetadataJson(
+  static RunnerConfig fromMetadataJson(
     Map<String, Object?> json, {
     String token = '',
   }) {
-    return DockerRunnerConfig(
+    final containerized = json['containerized'] as bool? ?? true;
+    final defaultLabels = containerized
+        ? 'self-hosted,linux,x64'
+        : 'self-hosted,macOS,ARM64';
+    return RunnerConfig(
       name: (json['name'] as String? ?? '').trim(),
       scope: RunnerScope.fromString(json['scope'] as String?),
       target: (json['target'] as String? ?? '').trim(),
       token: token,
-      labels: (json['labels'] as String? ?? 'self-hosted,linux,x64').trim(),
-      registry: (json['registry'] as String? ?? '100.84.216.95:5000').trim(),
+      labels: (json['labels'] as String? ?? defaultLabels).trim(),
+      registry: (json['registry'] as String? ?? '').trim(),
+      containerized: containerized,
       ephemeral: json['ephemeral'] as bool? ?? true,
       policy: ContainerPolicy.fromJson(json['policy']),
     );
   }
 
-  DockerRunnerConfig copyWith({
+  RunnerConfig copyWith({
     String? name,
     RunnerScope? scope,
     String? target,
     String? token,
     String? labels,
     String? registry,
+    bool? containerized,
     bool? ephemeral,
     ContainerPolicy? policy,
   }) {
-    return DockerRunnerConfig(
+    return RunnerConfig(
       name: name ?? this.name,
       scope: scope ?? this.scope,
       target: target ?? this.target,
       token: token ?? this.token,
       labels: labels ?? this.labels,
       registry: registry ?? this.registry,
+      containerized: containerized ?? this.containerized,
       ephemeral: ephemeral ?? this.ephemeral,
       policy: policy ?? this.policy,
     );
@@ -359,7 +369,7 @@ final class ServiceItem {
   final int restartDelaySeconds;
   final WorkerContainerConfig containerConfig;
   final String? sandboxDir;
-  final DockerRunnerConfig? runnerConfig;
+  final RunnerConfig? runnerConfig;
   final ServiceStatus status;
   final DateTime? startedAt;
   final int restartCount;
@@ -375,10 +385,18 @@ final class ServiceItem {
 
   bool get isHostWorker => isWorker && !containerConfig.enabled;
 
-  bool get isDockerRunner => kind == .dockerRunner;
+  bool get isRunner => kind == .runner;
 
-  /// True for both Docker runners and workers currently configured to run inside a container.
-  bool get runsInDocker => isDockerRunner || isContainerizedWorker;
+  bool get isContainerizedRunner =>
+      isRunner && (runnerConfig?.containerized ?? true);
+
+  bool get isHostRunner => isRunner && !(runnerConfig?.containerized ?? true);
+
+  /// True for containerized Docker runners and workers currently configured to run inside a container.
+  bool get runsInDocker => isContainerizedRunner || isContainerizedWorker;
+
+  /// True for native macOS host processes (host workers and non-containerized runners).
+  bool get runsOnHost => isHostWorker || isHostRunner;
 
   /// Deterministic slug used for a containerized worker's compose project and sandbox directory.
   String get workerSandboxSlug {
@@ -387,7 +405,7 @@ final class ServiceItem {
     final tail = parts.length >= 2
         ? '${parts[parts.length - 2]}-${parts.last}'
         : (parts.isEmpty ? 'worker' : parts.last);
-    final base = DockerRunnerConfig.sanitizeName(
+    final base = RunnerConfig.sanitizeName(
       tail.replaceAll(RegExp(r'\.[a-zA-Z0-9]+$'), ''),
     );
     var hash = 0x811c9dc5;
@@ -401,20 +419,20 @@ final class ServiceItem {
   }
 
   String get dockerComposeDir => switch (kind) {
-    .dockerRunner => path,
+    .runner => isContainerizedRunner ? path : '',
     .worker => sandboxDir ?? '',
   };
 
   String? get dockerContainerName => switch (kind) {
-    .dockerRunner => runnerConfig?.runnerContainerName,
+    .runner => isContainerizedRunner ? runnerConfig?.runnerContainerName : null,
     .worker =>
       isContainerizedWorker ? 'ks-worker-$workerSandboxSlug-worker' : null,
   };
 
-  String get dockerLogServiceName => isDockerRunner ? 'runner' : 'worker';
+  String get dockerLogServiceName => isRunner ? 'runner' : 'worker';
 
   String get badgeLabel => switch (kind) {
-    .dockerRunner => 'RUNNER',
+    .runner => isHostRunner ? 'HOST RUNNER' : 'RUNNER',
     .worker => isContainerizedWorker ? 'SANDBOX' : 'WORKER',
   };
 
@@ -432,6 +450,9 @@ final class ServiceItem {
   String get subtitle {
     if (runnerConfig case final cfg?) {
       final mode = cfg.ephemeral ? 'ephemeral' : 'persistent';
+      if (!cfg.containerized) {
+        return '${cfg.scope.envValue}: ${cfg.target}  •  macOS host  •  $mode';
+      }
       final allowCount = cfg.effectiveAllowedTargets.length;
       final hostTag = cfg.policy.allowHostAccess ? '  •  host:ON' : '';
       return '${cfg.scope.envValue}: ${cfg.target}  •  allow:$allowCount  •  $mode$hostTag';
@@ -467,7 +488,7 @@ final class ServiceItem {
     WorkerContainerConfig? containerConfig,
     String? sandboxDir,
     bool clearSandboxDir = false,
-    DockerRunnerConfig? runnerConfig,
+    RunnerConfig? runnerConfig,
     ServiceStatus? status,
     DateTime? startedAt,
     bool clearStartedAt = false,

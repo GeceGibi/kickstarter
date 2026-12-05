@@ -28,6 +28,10 @@ final class PathsRepo {
 
   String get workerRunScriptPath => '$sandboxDir/ks-worker-run.sh';
 
+  String get hostRunnerScriptPath => '$sandboxDir/ks-host-runner.sh';
+
+  String get runnerBinDir => '$baseDir/runner-bin';
+
   String get workerSandboxesDir => '$baseDir/worker-sandboxes';
 
   String workerSandboxDir(String slug) => '$workerSandboxesDir/$slug';
@@ -91,6 +95,11 @@ final class PathsRepo {
     await _writeIfChanged(
       workerRunScriptPath,
       SandboxAssets.workerRunScript,
+      executable: true,
+    );
+    await _writeIfChanged(
+      hostRunnerScriptPath,
+      SandboxAssets.hostRunnerScript,
       executable: true,
     );
   }
@@ -181,7 +190,7 @@ final class PathsRepo {
     }
   }
 
-  /// Reads all Docker runner configurations from `~/.kickstarter/runners/*`.
+  /// Reads all GitHub Actions runner configurations from `~/.kickstarter/runners/*`.
   Future<List<ServiceItem>> readRunners() async {
     final root = Directory(runnersDir);
     if (!root.existsSync()) return const [];
@@ -196,12 +205,12 @@ final class PathsRepo {
         final decoded = jsonDecode(await metaFile.readAsString());
         if (decoded is! Map) continue;
         final map = decoded.map((k, v) => MapEntry(k.toString(), v));
-        final cfg = DockerRunnerConfig.fromMetadataJson(map);
+        final cfg = RunnerConfig.fromMetadataJson(map);
         if (cfg.name.isEmpty) continue;
         items.add(
           ServiceItem(
             id: 'runner:${cfg.name}',
-            kind: .dockerRunner,
+            kind: .runner,
             path: entity.path,
             runnerConfig: cfg,
           ),
@@ -213,8 +222,8 @@ final class PathsRepo {
     return items;
   }
 
-  /// Creates or updates a Docker runner's `runner.json`, `.env` (`chmod 600`), and `docker-compose.yml`.
-  Future<ServiceItem> writeRunner(DockerRunnerConfig config) async {
+  /// Creates or updates a runner's `runner.json`, `.env` (`chmod 600`), and (when containerized) `docker-compose.yml`.
+  Future<ServiceItem> writeRunner(RunnerConfig config) async {
     await ensureStructure();
     final dir = Directory(runnerDir(config.name));
     await dir.create(recursive: true);
@@ -236,13 +245,16 @@ final class PathsRepo {
     await envFile.writeAsString(_buildRunnerEnv(config, effectiveToken));
     await Process.run('/bin/chmod', ['600', envFile.path]);
 
-    await File(
-      runnerComposePath(config.name),
-    ).writeAsString(_buildRunnerCompose(config));
+    final composeFile = File(runnerComposePath(config.name));
+    if (config.containerized) {
+      await composeFile.writeAsString(_buildRunnerCompose(config));
+    } else if (composeFile.existsSync()) {
+      await composeFile.delete();
+    }
 
     return ServiceItem(
       id: 'runner:${config.name}',
-      kind: .dockerRunner,
+      kind: .runner,
       path: dir.path,
       runnerConfig: config.copyWith(token: ''),
     );
@@ -297,7 +309,7 @@ final class PathsRepo {
     return lines.isEmpty ? '' : '${lines.join('\n')}\n';
   }
 
-  String _buildRunnerEnv(DockerRunnerConfig cfg, String token) {
+  String _buildRunnerEnv(RunnerConfig cfg, String token) {
     final lines = <String>[
       'RUNNER_SCOPE=${cfg.scope.envValue}',
       if (cfg.scope == .org)
@@ -308,7 +320,7 @@ final class PathsRepo {
       'RUNNER_NAME_PREFIX=${cfg.name}',
       'LABELS=${cfg.labels}',
       'EPHEMERAL=${cfg.ephemeral ? 'true' : 'false'}',
-      'REGISTRY_URL=${cfg.registry}',
+      if (cfg.containerized) 'REGISTRY_URL=${cfg.registry}',
     ];
     return '${lines.join('\n')}\n';
   }
@@ -467,7 +479,7 @@ final class PathsRepo {
   }
 
   /// Generates a strictly isolated Docker-in-Docker runner stack protected by the shared egress guard.
-  String _buildRunnerCompose(DockerRunnerConfig cfg) {
+  String _buildRunnerCompose(RunnerConfig cfg) {
     final targets = cfg.effectiveAllowedTargets;
     final targetsCsv = targets.join(',');
     final allowHost = cfg.policy.allowHostAccess;

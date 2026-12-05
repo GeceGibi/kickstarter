@@ -5,12 +5,12 @@ final class HeaderBar extends ConsumerWidget {
   const HeaderBar({super.key});
 
   Future<void> _openAddRunnerDialog(BuildContext context, WidgetRef ref) async {
-    final config = await showDialog<DockerRunnerConfig>(
+    final config = await showDialog<RunnerConfig>(
       context: context,
       builder: (_) => const AddRunnerDialog(),
     );
     if (config == null) return;
-    final error = await ref.read(runnerPod.notifier).addDockerRunner(config);
+    final error = await ref.read(runnerPod.notifier).addRunner(config);
     if (error != null && context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(error)),
